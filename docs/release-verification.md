@@ -83,8 +83,8 @@ Before changing the registry status from `Candidate` to `Release-grade`:
    `BATCH_SIZE = 8`);
 4. verify that Section 1 reports `NOTEBOOK_SOURCE.repository_revision` equal to the revision recorded in
    `metadata.dimer.generated_from` and that the installed core package versions equal the inline `PINS`
-   (= `pyproject.toml`): `torch==2.14.0`, `transformers==4.57.6`, `huggingface-hub==0.36.2`, `safetensors==0.8.0`,
-   `numpy==2.5.3`, `pillow==11.3.0`, `pyarrow==25.0.1`, installed by Section 1 into the isolated environment
+   (= `pyproject.toml`): `torch==2.14.0`, `transformers==5.20.2`, `huggingface-hub==1.32.0`, `safetensors==0.8.0`,
+   `numpy==2.5.3`, `pillow==13.0.0`, `pyarrow==25.0.1`, installed by Section 1 into the isolated environment
    (`dimer_isolated_env_<lock digest>/`, managed CPython 3.12.12, `--require-hashes`) with **no** restart: a run that
    needed a restart is recorded with `restarted: true` and is not promotion evidence (RUN10/REL2);
 5. verify every default-path stage completes:
