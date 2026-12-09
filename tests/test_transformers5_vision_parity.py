@@ -81,3 +81,30 @@ def test_processor_uses_the_pil_image_backend():
     image_processor = type(processor.image_processor)
     assert image_processor.__name__ in {"Idefics3ImageProcessorPil", "Idefics3ImageProcessor"}
     assert "TorchvisionBackend" not in [base.__name__ for base in image_processor.__mro__]
+
+
+def test_from_pretrained_applies_both_restores(monkeypatch, tmp_path):
+    """The one load path must call load_processor and restore_legacy_vision_positions (review F3 on PR
+    #18): without this, removing either call would only fail the notebook-parity tests, which a
+    regeneration hides."""
+    import types
+
+    from smoldocling_document_extraction_pipeline import pipeline as module
+
+    calls = []
+    model = _tiny_model()
+    tokenizer = types.SimpleNamespace(convert_tokens_to_ids=lambda token: 1, pad_token_id=0)
+
+    def fake_processor(location, **common):
+        calls.append(("load_processor", common.get("trust_remote_code")))
+        return types.SimpleNamespace(tokenizer=tokenizer)
+
+    def fake_restore(loaded):
+        calls.append(("restore_legacy_vision_positions", loaded is model))
+        return True
+
+    monkeypatch.setattr(module, "load_processor", fake_processor)
+    monkeypatch.setattr(module, "restore_legacy_vision_positions", fake_restore)
+    monkeypatch.setattr(transformers.AutoModelForImageTextToText, "from_pretrained", lambda *a, **k: model)
+    module.SmolDoclingPipeline.from_pretrained(device="cpu", weights_dir=tmp_path, allow_download=True)
+    assert calls == [("load_processor", False), ("restore_legacy_vision_positions", True)]
