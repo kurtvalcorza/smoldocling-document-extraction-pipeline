@@ -17,6 +17,7 @@ import json
 import random
 import re
 import time
+import types
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -156,6 +157,87 @@ def _weight_digest(root: Path) -> str | None:
     with open(manifest_path, encoding="utf-8") as handle:
         entries = json.load(handle).get("files", [])
     return next((e["sha256"] for e in entries if e["path"] == WEIGHTS_FILE), None)
+
+
+# transformers 4.57.6 -> 5.x compatibility. Two 5.x changes move this checkpoint's outputs, and both are undone here
+# so that 5.x loads run the vision arithmetic 4.57.6 ran:
+# 1. Idefics3VisionEmbeddings.forward was rewritten (4.57.6 modeling_idefics3.py:134-165 -> 5.20.2 :129-172). 4.57.6
+#    scales the fractional patch coordinates by (1 - 1e-6), so on a full 32x32 tile grid the row and column buckets
+#    are 0, 0, 1, ..., 30 (961 distinct position ids); 5.20.2 only clamps the top end, giving 0, 1, ..., 31 (1024
+#    ids), which shifts the position embedding of every patch past row/column 0 by one bucket. The 4.57.6 formula is
+#    bound on the loaded model's own embeddings instance (not the class), so no other model in the process changes.
+# 2. The 5.x image-processor auto class picks the torchvision backend for Idefics3ImageProcessor where 4.57.6 used
+#    the PIL processor (pixel values differ by up to one uint8 level); backend="pil" restores the 4.57.6 pixels.
+# With both, step-0 logits on CPU are bit-exact to 4.57.6 for the drawn page and four Belfort lines.
+_LEGACY_VISION_FROM_MAJOR = 5
+
+
+def _transformers_major() -> int:
+    import transformers
+
+    return int(transformers.__version__.split(".", 1)[0])
+
+
+def _processor_kwargs() -> dict[str, Any]:
+    """Extra AutoProcessor kwargs: the PIL image-processor backend on transformers >= 5 (4.x already uses it)."""
+    return {"backend": "pil"} if _transformers_major() >= _LEGACY_VISION_FROM_MAJOR else {}
+
+
+def load_processor(location: str | Path, **common: Any) -> Any:
+    """Load the snapshot's processor with the 4.57.6 image-processor backend (PIL) and refuse any other backend."""
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(str(location), **common, **_processor_kwargs())
+    name = type(processor.image_processor).__name__
+    if _transformers_major() >= _LEGACY_VISION_FROM_MAJOR and not name.endswith("Pil"):
+        raise RuntimeError(f"expected the PIL image-processor backend (as transformers 4.57.6 used), got {name}")
+    return processor
+
+
+def _legacy_vision_position_ids(embeddings: Any, pixel_values: Any, patch_attention_mask: Any) -> Any:
+    """Position ids exactly as transformers 4.57.6 Idefics3VisionEmbeddings.forward computes them (:140-162)."""
+    import torch
+
+    batch_size, _, max_im_h, max_im_w = pixel_values.shape
+    max_nb_patches_h, max_nb_patches_w = max_im_h // embeddings.patch_size, max_im_w // embeddings.patch_size
+    boundaries = torch.arange(1 / embeddings.num_patches_per_side, 1.0, 1 / embeddings.num_patches_per_side, device=pixel_values.device)
+    position_ids = torch.full(size=(batch_size, max_nb_patches_h * max_nb_patches_w), fill_value=0, device=pixel_values.device)
+    for batch_idx, p_attn_mask in enumerate(patch_attention_mask):
+        nb_patches_h = p_attn_mask[:, 0].sum()
+        nb_patches_w = p_attn_mask[0].sum()
+        h_indices = torch.arange(nb_patches_h, device=position_ids.device, dtype=pixel_values.dtype)
+        w_indices = torch.arange(nb_patches_w, device=position_ids.device, dtype=pixel_values.dtype)
+        fractional_coords_h = h_indices / nb_patches_h * (1 - 1e-6)
+        fractional_coords_w = w_indices / nb_patches_w * (1 - 1e-6)
+        bucket_coords_h = torch.bucketize(fractional_coords_h, boundaries, right=True)
+        bucket_coords_w = torch.bucketize(fractional_coords_w, boundaries, right=True)
+        pos_ids = (bucket_coords_h[:, None] * embeddings.num_patches_per_side + bucket_coords_w).flatten()
+        position_ids[batch_idx][p_attn_mask.view(-1)] = pos_ids
+    return position_ids
+
+
+def _legacy_vision_embeddings_forward(self: Any, pixel_values: Any, patch_attention_mask: Any) -> Any:
+    """transformers 4.57.6 Idefics3VisionEmbeddings.forward (modeling_idefics3.py:134-165), bound per instance."""
+    patch_embeds = self.patch_embedding(pixel_values)
+    embeddings = patch_embeds.flatten(2).transpose(1, 2)
+    return embeddings + self.position_embedding(_legacy_vision_position_ids(self, pixel_values, patch_attention_mask))
+
+
+def restore_legacy_vision_positions(model: Any) -> bool:
+    """Bind the 4.57.6 position-id formula on ``model.model.vision_model.embeddings`` (transformers >= 5 only).
+
+    Returns True when bound, False on transformers 4.x (whose own forward is the 4.57.6 formula). Raises when the
+    embeddings module is not an Idefics3VisionEmbeddings at the expected path, so a layout change cannot pass silently.
+    """
+    if _transformers_major() < _LEGACY_VISION_FROM_MAJOR:
+        return False
+    from transformers.models.idefics3.modeling_idefics3 import Idefics3VisionEmbeddings
+
+    embeddings = getattr(getattr(getattr(model, "model", None), "vision_model", None), "embeddings", None)
+    if not isinstance(embeddings, Idefics3VisionEmbeddings):
+        raise RuntimeError(f"expected Idefics3VisionEmbeddings at model.model.vision_model.embeddings, got {type(embeddings).__name__}")
+    embeddings.forward = types.MethodType(_legacy_vision_embeddings_forward, embeddings)
+    return True
 
 
 def normalise_text(text: str) -> str:
@@ -516,14 +598,16 @@ class SmolDoclingPipeline:
             )
         # Refuse invalid snapshots before importing model libraries.
         import torch
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from transformers import AutoModelForImageTextToText
 
         resolved_device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
         # float32 on every device: the adapter is trained in float32 and overlays without a cast, and CPU,
         # Tesla-class and consumer GPUs then run the same arithmetic.
         dtype = torch.float32
-        processor = AutoProcessor.from_pretrained(location, **common)
+        # The only model/processor load path: inference, adapt(), from_artifact() and the notebook all come here.
+        processor = load_processor(location, **common)
         model = AutoModelForImageTextToText.from_pretrained(location, dtype=dtype, **common)
+        restore_legacy_vision_positions(model)
         model = model.eval().to(resolved_device)
         for param in model.parameters():
             param.requires_grad_(False)
